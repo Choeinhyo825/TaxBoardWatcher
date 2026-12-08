@@ -20,6 +20,31 @@ pyinstaller --noconsole --onefile --name TaxBoardWatcher --add-data "dist/data/*
 C:\Users\사용자명\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup
 ```
 
+### 개발·테스트 실행
+아래 경우는 개발·테스트 실행으로 판정합니다(`is_dev_run()`).
+- `python TaxBoardWatcher.py` 로 실행
+- 소스 폴더에서 빌드한 exe 실행(`dist/TaxBoardWatcher.exe`, 상위 폴더에 `TaxBoardWatcher.py` 가 있음)
+- 실행 인자에 `--dev` 를 준 경우
+
+개발·테스트 실행은
+- 시작프로그램 바로가기를 바꾸지 않습니다(테스트 exe 로 자동 시작이 바뀌는 것 방지).
+- 새 버전이 있어도 릴리스 exe 로 교체하지 않고 안내만 합니다.
+- 중복 실행 방지를 설치본과 따로 적용해, 설치본이 실행 중이어도 함께 띄울 수 있습니다.
+- `data/` 는 현재 폴더 기준이므로 실행할 폴더로 이동한 뒤 실행합니다.
+
+```sh
+# dist exe 테스트 실행
+cd dist
+./TaxBoardWatcher.exe
+```
+
+### 홈택스 조회
+자료실 화면(UTXPPBAA31)이 목록을 불러올 때 쓰는 요청을 직접 호출합니다(크롬·Selenium 불필요, 쿠키·토큰 없이 응답).
+- `POST https://hometax.go.kr/wqAction.do?actionId=ATXPPBAA001R01&screenId=UTXPPBAA31`
+- 본문 JSON `{"blrdNo": "2", ..., "pageInfoVO": {"pageSize": "10", "pageNum": "1"}}`
+- 응답 `intgTbbsInqrDVOList` 의 `tbbsSn`(번호)·`tbbsTtl`(제목)·`lstAltDtm`(변경일) 사용, 글 코드는 `변경일_번호`
+- 조회가 막히면 브라우저 개발자 도구 네트워크 탭에서 위 요청의 본문·헤더를 다시 확인합니다.
+
 ### 배포 (자동 업데이트)
 `v*` 태그를 push하면 GitHub Actions([.github/workflows/release.yml](.github/workflows/release.yml))가 exe를 빌드해 Release에 올리고,
 사용자 PC의 프로그램이 최신 Release를 확인해 트레이 메뉴에서 업데이트합니다.

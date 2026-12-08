@@ -1,16 +1,8 @@
-from selenium.common.exceptions import NoSuchElementException, TimeoutException
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.common.by import By
-from webdriver_manager.chrome import ChromeDriverManager
-from selenium.webdriver.chrome.service import Service
-from selenium.webdriver.chrome.options import Options
 from PIL import Image, ImageDraw, ImageTk
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from win32com.client import Dispatch
 from urllib.parse import urlencode
-from selenium import webdriver
 from bs4 import BeautifulSoup
 from html import escape
 from io import BytesIO
@@ -35,7 +27,7 @@ try:
 except ImportError:
     WinotifyNotification = None
 
-VERSION = "v.5.0.6"
+VERSION = "v.5.0.7"
 
 # --- 자동 업데이트(GitHub Releases) ---
 GITHUB_REPO = "Choeinhyo825/TaxBoardWatcher"
@@ -44,6 +36,9 @@ UPDATE_CHECK_INTERVAL = 6 * 60 * 60  # 자동 업데이트 확인 최소 간격(
 
 BOARD_DATA = "data/board_data.json"
 LOG = "data/log.txt"
+LOG_MAX_BYTES = 512 * 1024   # log.txt가 이 크기를 넘으면
+LOG_KEEP_BYTES = 256 * 1024  # 오래된 줄을 지우고 최근 이만큼만 남긴다
+_log_lock = threading.Lock()
 ICON = 'data/tax.png'
 SEARCHING_ICON = 'data/searching.png'
 CONFIG = "data/config.json"
@@ -93,9 +88,41 @@ _logo_pil_cache: dict = {}  # site_key -> PIL.Image | None
 _interval_changed = threading.Event()  # 모니터링 주기 변경 시 sleep 중단용
 _notify_queue = queue.Queue()  # 새 글 알림을 순차 표시하기 위한 큐
 
+SNOOZE_MINUTES = 10  # 새 글 알림의 '다시 알림' 간격(분)
+_snooze_cond = threading.Condition()
+_snooze_pending = 0  # '다시 알림'으로 대기 중인 알림 수
+
 def enqueue_notification(*args, **kwargs):
     """새 글 알림을 큐에 넣는다. 모니터링 스레드가 알림창 대기(mainloop)로 멈추지 않도록 한다."""
     _notify_queue.put((args, kwargs))
+
+def snooze_notification(*args, **kwargs):
+    """SNOOZE_MINUTES 뒤에 같은 알림을 다시 큐에 넣는다."""
+    global _snooze_pending
+    kwargs["reminder"] = True
+    with _snooze_cond:
+        _snooze_pending += 1
+
+    def _fire():
+        global _snooze_pending
+        enqueue_notification(*args, **kwargs)  # 큐에 먼저 넣고 대기 수를 줄여야 wait_notifications_idle이 놓치지 않는다
+        with _snooze_cond:
+            _snooze_pending -= 1
+            _snooze_cond.notify_all()
+
+    t = threading.Timer(SNOOZE_MINUTES * 60, _fire)
+    t.daemon = True
+    t.start()
+
+def wait_notifications_idle():
+    """표시 대기·표시 중인 알림과 '다시 알림' 대기 중인 알림이 모두 끝날 때까지 기다린다."""
+    while True:
+        with _snooze_cond:
+            _snooze_cond.wait_for(lambda: _snooze_pending == 0)
+        _notify_queue.join()
+        with _snooze_cond:
+            if _snooze_pending == 0 and _notify_queue.unfinished_tasks == 0:
+                return
 
 def _notification_worker():
     """알림 큐를 소비해 한 번에 하나씩 알림창을 표시하는 전용 스레드."""
@@ -231,8 +258,28 @@ def tax_log(logType, category, message):
         category = "[ SYSTEM ]"
 
     now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with open(LOG, "a", encoding="utf-8") as f:
-        f.write(f"[{now}] {logType} {category} {message}\n")
+    with _log_lock:  # 모니터링·알림·트레이 스레드가 동시에 쓰므로 한 줄씩 순서대로 기록
+        rotate_log_if_needed()
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(f"[{now}] {logType} {category} {message}\n")
+
+def rotate_log_if_needed():
+    """log.txt가 LOG_MAX_BYTES를 넘으면 오래된 앞부분을 지우고 최근 LOG_KEEP_BYTES 정도만 남긴다.
+    매 기록마다 지우면 파일을 자주 다시 쓰게 되므로, 한도를 넘었을 때 절반 정도로 한 번에 줄인다."""
+    try:
+        if os.path.getsize(LOG) < LOG_MAX_BYTES:
+            return
+        with open(LOG, "rb") as f:
+            f.seek(-LOG_KEEP_BYTES, os.SEEK_END)
+            tail = f.read()
+        nl = tail.find(b"\n")  # 잘린 첫 줄(글자 중간에서 잘렸을 수 있음)은 버리고 다음 줄부터 남긴다
+        tail = tail[nl + 1:] if nl >= 0 else b""
+        tmp = LOG + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(tail)
+        os.replace(tmp, LOG)
+    except OSError:
+        pass  # 파일이 없거나 다른 프로그램이 열어 잠근 경우는 다음 기록 때 다시 시도
 
 # 수동 모니터링 결과를 Windows 알림(토스트)으로 표시
 def notify_manual_monitor_toast(title: str, msg: str, *, error: bool = False):
@@ -260,7 +307,7 @@ def notify_manual_monitor_toast(title: str, msg: str, *, error: bool = False):
         tax_log("e", "", f"Windows 토스트 표시 실패: {e}")
 
 
-def send_notification(title, message, url=None, site_key=None, meta=None):
+def send_notification(title, message, url=None, site_key=None, meta=None, reminder=False):
     BG     = "#ffffff"
     BG_MSG = "#f4f7fb"
     ACCENT = "#0078D7"
@@ -286,6 +333,9 @@ def send_notification(title, message, url=None, site_key=None, meta=None):
             root.destroy()
         def on_close():
             root.destroy()
+        def on_snooze():
+            snooze_notification(title, message, url, site_key=site_key, meta=meta)
+            root.destroy()
 
         # 1px 외곽 테두리
         outer = tk.Frame(root, bg="#c8cdd2", padx=1, pady=1)
@@ -299,7 +349,11 @@ def send_notification(title, message, url=None, site_key=None, meta=None):
         drag_bar.pack(fill="x", side="top")
         drag_bar.pack_propagate(False)
 
-        bar_lbl = tk.Label(drag_bar, text="TaxBoardWatcher - 새로운 게시물" if url else "TaxBoardWatcher", bg=ACCENT,
+        if url:
+            bar_text = "TaxBoardWatcher - 새로운 게시물" + (" (다시 알림)" if reminder else "")
+        else:
+            bar_text = "TaxBoardWatcher"
+        bar_lbl = tk.Label(drag_bar, text=bar_text, bg=ACCENT,
                            fg="white", font=(FONT, 9), padx=12)
         bar_lbl.pack(side="left", fill="y")
 
@@ -358,6 +412,10 @@ def send_notification(title, message, url=None, site_key=None, meta=None):
                       bg=ACCENT, fg="white", font=(FONT, 9),
                       relief="flat", padx=10, pady=1, cursor="hand2",
                       activebackground="#106EBE", activeforeground="white").pack(side="left", padx=4)
+            tk.Button(btn_row, text=f"{SNOOZE_MINUTES}분 뒤 다시 알림", command=on_snooze,
+                      bg="#e8e8e8", fg="#444444", font=(FONT, 9),
+                      relief="flat", padx=10, pady=1, cursor="hand2",
+                      activebackground="#d4d4d4").pack(side="left", padx=4)
             tk.Button(btn_row, text="닫기", command=on_close,
                       bg="#e8e8e8", fg="#444444", font=(FONT, 9),
                       relief="flat", padx=10, pady=1, cursor="hand2",
@@ -568,95 +626,74 @@ def load_data():
 
 # --- 홈택스 스크래핑 ---
 class HomeTaxScraper:
-    # WebDriver 초기화
-    def init_driver(self):
-        # ChromeOptions 설정
-        chrome_options = Options()
-        chrome_options.add_argument("--headless")
-        # 기본 headless 창(800x600)에서는 그리드 우측 컬럼(변경일 등)이 overflow:hidden으로 잘려
-        # Selenium .text가 빈 문자열을 반환하므로 창을 넓게 띄운다.
-        chrome_options.add_argument("--window-size=1920,1080")
-        chrome_options.add_argument('--no-sandbox')
-        chrome_options.add_argument('--disable-dev-shm-usage')
-        # ChromeDriverManager에서 설치된 드라이버 경로 가져오기
-        service = Service(ChromeDriverManager().install())
-        # WebDriver를 초기화할 때, service와 options를 명확히 전달
-        self.driver = webdriver.Chrome(service=service, options=chrome_options)
-        
-    # __init__
+    # 자료실 화면(UTXPPBAA31)이 목록을 채울 때 부르는 조회 요청을 직접 호출한다.
+    # 브라우저(크롬)를 띄우지 않아도 화면 그리드와 같은 10건(번호·제목·변경일)이 JSON으로 온다.
+    API_URL = "https://hometax.go.kr/wqAction.do?actionId=ATXPPBAA001R01&screenId=UTXPPBAA31&popupYn=false&realScreenId="
+    API_REFERER = "https://hometax.go.kr/websquare/websquare.html?w2xPath=/ui/pp/index_pp.xml&menuCd=UTXPPBAA31"
+    API_BODY = {
+        "blrdNo": "2",              # 게시판 번호(자료실)
+        "endDt": "", "strtDt": "",
+        "schCntn": "", "schType": "all",
+        "tbbsBsafClCd": "all", "tbbsClsfCd": "all",
+        "inqrCntPlus": False,
+        "pageInfoVO": {"totalCount": "", "pageSize": "10", "pageNum": "1"},
+    }
+
     def __init__(self, shared_data):
         self.url = "https://hometax.go.kr/websquare/websquare.html?w2xPath=/ui/pp/index_pp.xml&tmIdx=16&tm2lIdx=1602000000&tm3lIdx="
         self.known_posts = shared_data.get("hometax", {})
-        self.driver = None
+        self.session = make_http_session()
 
     def fetch_latest_posts(self):
         self._fetch_ok = False
         try:
-            self.init_driver()
-            self.driver.get(self.url)
-
-            # 홈택스는 WebSquare + 보안체크(serviceCheck/permission/token/wqAction) 단계를
-            # 거쳐 그리드가 뜨기까지 ~10초가 걸린다. 고정 sleep 대신 요소가 채워질 때까지 대기.
-            wait = WebDriverWait(self.driver, 30)
-            tbody = wait.until(
-                EC.presence_of_element_located(
-                    (By.CSS_SELECTOR, '#mf_txppWframe_grdList_body_tbody')
-                )
+            res = self.session.post(
+                self.API_URL,
+                data=json.dumps(self.API_BODY).encode("utf-8"),
+                headers={
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                    "Referer": self.API_REFERER,
+                },
+                timeout=15,
             )
-            # tbody가 생겨도 행 데이터가 아직 안 채워질 수 있으므로 최소 1행이 생길 때까지 대기
-            wait.until(
-                lambda d: len(tbody.find_elements(By.CSS_SELECTOR, 'tr')) > 0
-            )
+            res.raise_for_status()
+            data = res.json()
+            result = (data.get("resultMsg") or {}).get("result")
+            if result != "S":
+                tax_log("w", "hometax", f"조회 응답이 성공이 아닙니다: {data.get('resultMsg')}")
+                return []
 
-            # 모든 tr 요소 찾기
-            rows = tbody.find_elements("css selector", 'tr')
+            rows = data.get("intgTbbsInqrDVOList") or []
             posts = []
-
-            # .text는 화면에 보이는 텍스트만 반환하므로(잘린 셀은 ''), 표시 여부와 무관한 textContent를 읽는다.
-            def cell_text(row, colindex, tag):
-                td = row.find_element("css selector", f'td[data-colindex="{colindex}"]')
-                return (td.find_element("css selector", tag).get_attribute("textContent") or "").strip()
-
             for row in rows:
-                try:
-                    code = cell_text(row, 0, 'nobr')        # 번호
-                    title = cell_text(row, 2, 'a')          # 제목
-                    date_raw = cell_text(row, 4, 'nobr')    # 변경일
-                    date_digits = re.sub(r"\D", "", date_raw)
-                    if len(date_digits) < 8:
-                        tax_log("w", "hometax", f"변경일 파싱 생략(형식 불명): 번호={code!r} raw={date_raw!r}")
-                        continue
-                    date_compact = date_digits[:8]
-                    changed_date = date_raw
-                    posts.append(
-                        {
-                            "code": f"{date_compact}_{code}",
-                            "number": code,
-                            "title": title,
-                            "changed_date": changed_date,
-                        }
-                    )
-                except Exception as e:
-                    tax_log("e", "hometax", f"행 파싱 오류: {e}")
+                number = str(row.get("tbbsSn") or "").strip()         # 번호
+                title = (row.get("tbbsTtl") or "").strip()            # 제목
+                date_digits = re.sub(r"\D", "", str(row.get("lstAltDtm") or ""))  # 변경일 yyyymmdd
+                if not number or len(date_digits) < 8:
+                    tax_log("w", "hometax", f"행 파싱 생략(형식 불명): 번호={number!r} 변경일={row.get('lstAltDtm')!r}")
+                    continue
+                d = date_digits[:8]
+                posts.append(
+                    {
+                        "code": f"{d}_{number}",
+                        "number": number,
+                        "title": title,
+                        "changed_date": f"{d[:4]}-{d[4:6]}-{d[6:]}",
+                    }
+                )
 
-            # 행은 있는데 하나도 파싱되지 않았다면 구조 변경 등으로 수집이 실패한 것이다.
+            # 행은 있는데 하나도 파싱되지 않았다면 응답 구조가 바뀐 것이다.
             # 이를 성공으로 처리하면 "새로운 글이 없습니다"로 오인되어 감지가 멈춘 줄 모르게 된다.
-            if rows and not posts:
+            if not posts:
                 tax_log("w", "hometax", f"목록 {len(rows)}행 중 파싱된 글이 없습니다. 조회 실패로 처리합니다.")
                 return []
 
             self._fetch_ok = True
             return posts
-        except (NoSuchElementException, TimeoutException):
-            tax_log("w", "hometax", f"필수 요소를 찾을 수 없습니다(로딩 지연/구조 변경). 30초 내 그리드가 나타나지 않았습니다.")
-            return []
         except Exception as e:
             tax_log("e", "hometax", f"모니터링 오류: {e}")
             return []
-        finally:
-            if self.driver:
-                self.driver.quit()
-                self.driver = None
 
     def check_update(self):
         self.updated = False
@@ -1648,15 +1685,15 @@ def check_for_update(manual=False):
             return
 
         tax_log("i", "", f"새 버전 발견: {latest} (현재 {VERSION})")
-        if not getattr(sys, "frozen", False):
-            # 스크립트(python) 실행 중에는 교체할 exe가 없으므로 안내만 한다.
+        if is_dev_run():
+            # 스크립트(python) 실행이나 소스 폴더에서 빌드한 테스트 exe는 릴리스 exe로 바꾸지 않고 안내만 한다.
             if manual:
-                notify_manual_monitor_toast("업데이트 확인", f"새 버전 {latest}이 있습니다. (exe 실행 시에만 자동 설치)")
+                notify_manual_monitor_toast("업데이트 확인", f"새 버전 {latest}이 있습니다. (개발·테스트 실행이라 설치하지 않음)")
             return
 
-        # 새 글 알림이 표시 대기/표시 중이면 끝날 때까지 기다린다.
+        # 새 글 알림이 표시 대기/표시 중이거나 '다시 알림' 대기 중이면 끝날 때까지 기다린다.
         # (이미 저장된 글이라 재시작 후에는 다시 알리지 않으므로, 먼저 종료하면 알림이 유실된다)
-        _notify_queue.join()
+        wait_notifications_idle()
         notify_manual_monitor_toast("업데이트", f"{latest}로 업데이트합니다. 잠시 후 다시 실행됩니다.")
         apply_update({
             "version": latest,
@@ -1771,9 +1808,34 @@ def run_monitor():
 # --- '시작프로그램'에 바로가기(.lnk) 파일 생성/갱신 ---
 # 실행할 때마다 확인해 바로가기가 현재 실행 중인 exe를 가리키지 않으면 다시 만든다.
 # (다른 폴더에 새로 받아 실행한 경우 마지막에 실행한 exe 기준으로 자동 시작되도록)
-def add_to_startup():
-    # python TaxBoardWatcher.py 로 실행하면 sys.executable 이 python.exe 이므로 바로가기를 건드리지 않는다
+def is_dev_run() -> bool:
+    """개발·테스트 실행인지 판정한다.
+    - python TaxBoardWatcher.py 로 실행(sys.executable = python.exe)
+    - 소스 폴더에서 빌드한 exe(…/TaxBoardWatcher/dist/TaxBoardWatcher.exe, 상위 폴더에 TaxBoardWatcher.py 가 있음)
+    - 실행 인자에 --dev 를 준 경우"""
+    if "--dev" in sys.argv[1:]:
+        return True
     if not getattr(sys, "frozen", False):
+        return True
+    parent = os.path.dirname(os.path.dirname(os.path.abspath(sys.executable)))
+    return os.path.isfile(os.path.join(parent, "TaxBoardWatcher.py"))
+
+def acquire_single_instance() -> bool:
+    """같은 종류(설치본/개발용)의 프로그램이 이미 실행 중이면 False.
+    개발용 실행은 다른 이름을 써서, 설치본이 도는 중에도 테스트할 수 있게 한다."""
+    global _instance_mutex
+    name = "Local\\TaxBoardWatcher" + ("-dev" if is_dev_run() else "")
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    _instance_mutex = kernel32.CreateMutexW(None, False, name)  # 프로세스가 끝날 때까지 쥐고 있는다
+    return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
+
+_instance_mutex = None
+
+def add_to_startup():
+    # 개발·테스트 실행(python 실행, 소스 폴더 dist 의 exe, --dev)은 바로가기를 건드리지 않는다.
+    # (테스트로 dist exe 를 띄웠다가 자동 시작이 개발용 exe 로 바뀌는 것을 막는다)
+    if is_dev_run():
         return
 
     startup_dir = os.path.join(os.getenv('APPDATA'), r"Microsoft\Windows\Start Menu\Programs\Startup")
@@ -1810,7 +1872,7 @@ def add_to_startup():
         tax_log("i", "", f"시작프로그램 바로가기 작업 폴더 갱신: {work_dir}")
 
 def asciiart():
-    with open(LOG, "a", encoding="utf-8") as f:
+    with _log_lock, open(LOG, "a", encoding="utf-8") as f:
         f.write(rf"=================================================================================================== {VERSION}""\n")
         f.write(r" _____                 ______                          _     _    _         _          _                  ""\n")
         f.write(r"|_   _|                | ___ \                        | |   | |  | |       | |        | |                 ""\n")
@@ -1858,7 +1920,14 @@ if __name__ == "__main__":
         except Exception:
             pass
     ensure_data_files()
+    if not acquire_single_instance():
+        # 시작프로그램 자동 실행 중에 exe를 또 실행한 경우 등. 알림이 두 번 뜨고 데이터 파일을 동시에 쓰지 않도록 종료한다.
+        tax_log("w", "", "이미 실행 중이라 새로 시작하지 않고 종료합니다.")
+        notify_manual_monitor_toast("TaxBoardWatcher", "이미 실행 중입니다. 작업 표시줄 트레이 아이콘을 확인하세요.")
+        sys.exit(0)
     asciiart()
+    if is_dev_run():
+        tax_log("i", "", "개발·테스트 실행: 시작프로그램 바로가기 갱신과 자동 업데이트를 하지 않습니다.")
     add_to_startup()
     get_config()
     if not os.path.exists(LOG):
