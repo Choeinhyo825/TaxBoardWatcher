@@ -27,7 +27,7 @@ try:
 except ImportError:
     WinotifyNotification = None
 
-VERSION = "v.5.0.7"
+VERSION = "v.5.0.8"
 
 # --- 자동 업데이트(GitHub Releases) ---
 GITHUB_REPO = "Choeinhyo825/TaxBoardWatcher"
@@ -728,53 +728,126 @@ class HomeTaxScraper:
             tax_log("i", "hometax", "새로운 글이 없습니다.")
         return self.updated, self.known_posts
 
-# --- 기획재정부 스크래핑 ---
-class MoefScraper:
-    def __init__(self, shared_data):
-        self.url = "https://www.moef.go.kr/lw/lap/TbPrvntcList.do?bbsId=MOSFBBS_000000000055&menuNo=7050300&searchCondition3=1&searchKeyword3=%EC%86%8C%EB%93%9D%EC%84%B8"
-        self.known_posts = shared_data.get("moef", {})
-        self.session = make_http_session()
+# --- 검색어로 조회하는 게시판 공통 ---
+class KeywordBoard:
+    """검색어 여러 개를 차례로 조회해 한 목록으로 합친다.
+    새로 추가된 검색어는 처음 조회한 목록을 기준으로만 저장하고 알림을 생략한다(기존 글 알림이 한꺼번에 뜨는 것 방지).
+    기준 저장을 마친 검색어는 board_data.json 의 KEYWORDS_KEY 에 게시판별로 기록한다."""
+    KEYWORDS_KEY = "_keywords"
+    site_key = ""
+    # 기재부·법제처·관보 공통 검색어. 관보는 '조세특례'로 검색하면 「조세특례제한법」처럼 괄호로 묶인
+    # 최근 입법예고가 빠지므로(2026-12-23 확인) 법 이름 전체를 쓴다.
+    # 첫 번째는 v5.0.7 이하에서 조회하던 검색어로, 검색어 기록이 없는 데이터는 이 검색어만 저장된 것으로 본다.
+    keywords = ("소득세법", "조세특례제한법")
+
+    def _init_keywords(self, shared_data):
+        self._shared_data = shared_data
+        saved = shared_data.get(self.KEYWORDS_KEY)
+        saved = saved.get(self.site_key) if isinstance(saved, dict) else None
+        self._known_keywords = set(saved) if isinstance(saved, list) else {self.keywords[0]}
+
+    def page_url(self, keyword):
+        raise NotImplementedError
+
+    def page_links(self):
+        """게시물 목록 화면에 표시할 (검색어, 주소) 목록."""
+        return [(kw, self.page_url(kw)) for kw in self.keywords]
+
+    def _fetch_keyword(self, keyword):
+        raise NotImplementedError
+
+    def _sort_posts(self, posts):
+        return posts
 
     def fetch_latest_posts(self):
         self._fetch_ok = False
+        merged = {}
         try:
-            res = self.session.get(self.url, timeout=15)
-            res.raise_for_status()
-            soup = BeautifulSoup(res.text, "html.parser")
-
-            posts = soup.select("ul.boardType3 li")
-            new_posts = []
-            
-            for post in posts:
-                link = post.find("a")
-                if not link:
-                    continue
-                href = link.get("href") or ""
-                mid = re.search(r'fn_egov_select\s*\(\s*["\']([^"\']+)["\']', href)
-                if mid:
-                    post_id = mid.group(1)
-                else:
-                    parts = href.split('"')
-                    post_id = parts[1] if len(parts) > 1 else None
-                if not post_id:
-                    continue
-                title = link.get_text(strip=True)
-                date_el = post.select_one(".boardInfo .infoLeft span.date")
-                date_str = ""
-                if date_el:
-                    date_str = re.sub(r"\s+", " ", date_el.get_text(separator=" ", strip=True))
-                    date_str = _moef_notice_period_strip(date_str)
-                depart_el = post.select_one(".boardInfo .infoLeft span.depart")
-                depart_str = depart_el.get_text(strip=True) if depart_el else ""
-                new_posts.append(
-                    {"code": post_id, "title": title, "date": date_str, "depart": depart_str}
-                )
-
+            for kw in self.keywords:
+                posts = self._fetch_keyword(kw)
+                # 일부 검색어만 받은 목록으로 저장하면 빠진 글이 다음 조회 때 새 글로 잘못 알려지므로 전체를 실패로 처리한다.
+                if not posts:
+                    tax_log("w", self.site_key, f"검색어 '{kw}' 조회 결과가 없습니다. 조회 실패로 처리합니다.")
+                    return []
+                for post in posts:
+                    merged.setdefault(post["code"], {**post, "keywords": []})["keywords"].append(kw)
             self._fetch_ok = True
-            return new_posts
+            return self._sort_posts(list(merged.values()))
         except Exception as e:
-            tax_log("e", "moef", f"모니터링 오류: {e}")
+            tax_log("e", self.site_key, f"모니터링 오류: {e}")
             return []
+
+    def _should_notify(self, post):
+        """이미 기준 저장을 마친 검색어에 걸린 글만 알린다."""
+        return any(kw in self._known_keywords for kw in post["keywords"])
+
+    def _save_new_keywords(self, posts, first_run):
+        """조회에 성공한 검색어를 기준 저장 완료로 기록한다. 저장할 내용이 바뀌면 True."""
+        if not self._fetch_ok:
+            return False
+        for kw in self.keywords:
+            if kw not in self._known_keywords and not first_run:
+                count = sum(kw in post["keywords"] for post in posts)
+                tax_log("i", self.site_key, f"검색어 추가({kw}): 현재 목록 {count}건을 기준으로 저장했습니다(알림 생략).")
+        self._known_keywords = set(self.keywords)
+        saved = self._shared_data.get(self.KEYWORDS_KEY)
+        if not isinstance(saved, dict):
+            saved = self._shared_data[self.KEYWORDS_KEY] = {}
+        if saved.get(self.site_key) == list(self.keywords):
+            return False
+        saved[self.site_key] = list(self.keywords)
+        return True
+
+# --- 기획재정부 스크래핑 ---
+class MoefScraper(KeywordBoard):
+    site_key = "moef"
+
+    def __init__(self, shared_data):
+        self.known_posts = shared_data.get("moef", {})
+        self.session = make_http_session()
+        self._init_keywords(shared_data)
+
+    def page_url(self, keyword):
+        base = "https://www.moef.go.kr/lw/lap/TbPrvntcList.do"
+        return f"{base}?{urlencode({'bbsId': 'MOSFBBS_000000000055', 'menuNo': '7050300', 'searchCondition3': '1', 'searchKeyword3': keyword})}"
+
+    def _sort_posts(self, posts):
+        return sorted(posts, key=lambda p: p["code"], reverse=True)
+
+    def _fetch_keyword(self, keyword):
+        res = self.session.get(self.page_url(keyword), timeout=15)
+        res.raise_for_status()
+        soup = BeautifulSoup(res.text, "html.parser")
+
+        posts = soup.select("ul.boardType3 li")
+        new_posts = []
+        
+        for post in posts:
+            link = post.find("a")
+            if not link:
+                continue
+            href = link.get("href") or ""
+            mid = re.search(r'fn_egov_select\s*\(\s*["\']([^"\']+)["\']', href)
+            if mid:
+                post_id = mid.group(1)
+            else:
+                parts = href.split('"')
+                post_id = parts[1] if len(parts) > 1 else None
+            if not post_id:
+                continue
+            title = link.get_text(strip=True)
+            date_el = post.select_one(".boardInfo .infoLeft span.date")
+            date_str = ""
+            if date_el:
+                date_str = re.sub(r"\s+", " ", date_el.get_text(separator=" ", strip=True))
+                date_str = _moef_notice_period_strip(date_str)
+            depart_el = post.select_one(".boardInfo .infoLeft span.depart")
+            depart_str = depart_el.get_text(strip=True) if depart_el else ""
+            new_posts.append(
+                {"code": post_id, "title": title, "date": date_str, "depart": depart_str}
+            )
+
+        return new_posts
 
     def check_update(self):
         self.updated = False
@@ -792,16 +865,18 @@ class MoefScraper:
                 "depart": post.get("depart", ""),
             }
             if post_code not in self.known_posts:
-                if not first_run:
+                if not first_run and self._should_notify(post):
                     tax_log("i", "moef", f"새 글 발견: {post_title} (코드: {post_code})")
                     enqueue_notification(
-                        "기획재정부", post_title, self.url, site_key="moef",
+                        "기획재정부", post_title, self.page_url(post["keywords"][0]), site_key="moef",
                         meta=[("예고기간", post.get("date", "")), ("담당", post.get("depart", ""))],
                     )
                 self.updated = True
 
         if first_run and latest_posts:
             tax_log("i", "moef", f"최초 실행: 현재 목록 {len(latest_posts)}건을 기준으로 저장했습니다(알림 생략).")
+        if self._save_new_keywords(posts, first_run):
+            self.updated = True
         if latest_posts:
             self.known_posts = latest_posts
         if self._fetch_ok and not self.updated:
@@ -809,56 +884,59 @@ class MoefScraper:
         return self.updated, self.known_posts
 
 # --- 법제처 스크래핑 ---
-class MolegScraper:
+class MolegScraper(KeywordBoard):
+    site_key = "moleg"
+
     def __init__(self, shared_data):
-        self.url = "https://www.moleg.go.kr/lawinfo/makingList.mo?mid=a10104010000&pageCnt=10&lsClsCd=&cptOfiOrgCd=&keyField=lmNm&keyWord=%EC%86%8C%EB%93%9D%EC%84%B8%EB%B2%95&stYdFmt=&edYdFmt="
         self.known_posts = shared_data.get("moleg", {})
         self.session = make_http_session()
+        self._init_keywords(shared_data)
 
-    def fetch_latest_posts(self):
-        self._fetch_ok = False
-        try:
-            res = self.session.get(self.url, timeout=15)
-            res.raise_for_status()
-            soup = BeautifulSoup(res.text, "html.parser")
+    def page_url(self, keyword):
+        base = "https://www.moleg.go.kr/lawinfo/makingList.mo"
+        return f"{base}?{urlencode({'mid': 'a10104010000', 'pageCnt': '10', 'lsClsCd': '', 'cptOfiOrgCd': '', 'keyField': 'lmNm', 'keyWord': keyword, 'stYdFmt': '', 'edYdFmt': ''})}"
 
-            rows = soup.select("#listForm table tbody tr")
-            new_posts = []
+    def _sort_posts(self, posts):
+        return sorted(posts, key=lambda p: p["start_date"], reverse=True)
 
-            for tr in rows:
-                tds = tr.find_all("td")
-                if len(tds) < 5:
-                    continue
-                law_type = tds[0].get_text(strip=True)
-                a = tds[1].find("a")
-                if not a:
-                    continue
-                href = a.get("href", "")
-                title = (a.get("title") or "").strip() or a.get_text(strip=True)
-                if not href or not title:
-                    continue
-                law_seq = self._extract_law_seq(href)
-                if not law_seq:
-                    continue
-                ministry = tds[2].get_text(strip=True)
-                start_date = tds[3].get_text(strip=True)
-                end_date = tds[4].get_text(strip=True)
-                new_posts.append(
-                    {
-                        "code": law_seq,
-                        "law_type": law_type,
-                        "title": title,
-                        "ministry": ministry,
-                        "start_date": start_date,
-                        "end_date": end_date,
-                    }
-                )
+    def _fetch_keyword(self, keyword):
+        res = self.session.get(self.page_url(keyword), timeout=15)
+        res.raise_for_status()
+        soup = BeautifulSoup(res.text, "html.parser")
 
-            self._fetch_ok = True
-            return new_posts
-        except Exception as e:
-            tax_log("e", "moleg", f"모니터링 오류: {e}")
-            return []
+        rows = soup.select("#listForm table tbody tr")
+        new_posts = []
+
+        for tr in rows:
+            tds = tr.find_all("td")
+            if len(tds) < 5:
+                continue
+            law_type = tds[0].get_text(strip=True)
+            a = tds[1].find("a")
+            if not a:
+                continue
+            href = a.get("href", "")
+            title = (a.get("title") or "").strip() or a.get_text(strip=True)
+            if not href or not title:
+                continue
+            law_seq = self._extract_law_seq(href)
+            if not law_seq:
+                continue
+            ministry = tds[2].get_text(strip=True)
+            start_date = tds[3].get_text(strip=True)
+            end_date = tds[4].get_text(strip=True)
+            new_posts.append(
+                {
+                    "code": law_seq,
+                    "law_type": law_type,
+                    "title": title,
+                    "ministry": ministry,
+                    "start_date": start_date,
+                    "end_date": end_date,
+                }
+            )
+
+        return new_posts
 
     def check_update(self):
         self.updated = False
@@ -878,19 +956,21 @@ class MolegScraper:
                 "end_date": post.get("end_date", ""),
             }
             if post_code not in self.known_posts:
-                if not first_run:
+                if not first_run and self._should_notify(post):
                     tax_log("i", "moleg", f"새 글 발견: {post_title} (코드: {post_code})")
                     sd = (post.get("start_date") or "").strip()
                     ed = (post.get("end_date") or "").strip()
                     period = f"{sd}~{ed}" if sd and ed else (sd or ed)
                     enqueue_notification(
-                        "법제처", post_title, self.url, site_key="moleg",
+                        "법제처", post_title, self.page_url(post["keywords"][0]), site_key="moleg",
                         meta=[("예고기간", period)],
                     )
                 self.updated = True
 
         if first_run and latest_posts:
             tax_log("i", "moleg", f"최초 실행: 현재 목록 {len(latest_posts)}건을 기준으로 저장했습니다(알림 생략).")
+        if self._save_new_keywords(posts, first_run):
+            self.updated = True
         if latest_posts:
             self.known_posts = latest_posts
         if self._fetch_ok and not self.updated:
@@ -902,67 +982,69 @@ class MolegScraper:
         return match.group(1) if match else None
 
 # --- 관보 스크래핑 ---
-class GwanboScraper:
+class GwanboScraper(KeywordBoard):
+    site_key = "gwanbo"
+
     def __init__(self, shared_data):
         self.url = "https://gwanbo.go.kr/SearchRestApi.jsp"
-        # 웹 기본검색(searchKeyword.do)은 GET pKeyword 로 입력·자동검색 트리거됨 (hidden #pKeyword)
-        self.search_keyword = "소득세법"
         self.headers = {
             "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
         }
         self.known_posts = shared_data.get("gwanbo", {})
         self.updated = False
         self.session = make_http_session()
+        self._init_keywords(shared_data)
 
-    def keyword_search_page_url(self):
+    def page_url(self, keyword):
+        # 웹 기본검색(searchKeyword.do)은 GET pKeyword 로 입력·자동검색 트리거됨 (hidden #pKeyword)
         base = "https://gwanbo.go.kr/user/search/searchKeyword.do"
-        return f"{base}?{urlencode({'pKeyword': self.search_keyword})}"
+        return f"{base}?{urlencode({'pKeyword': keyword})}"
 
-    def fetch_latest_posts(self):
-        self._fetch_ok = False
-        kw = self.search_keyword
-        try:
-            response = self.session.post(self.url, headers=self.headers, data={
-                "mode": "keyword",
-                "index": "gwanbo",
-                "query": f"(unstored_field_subject:({kw})) AND keyword_category_order:(@@ORDER_NUM)",
-                "pQuery_tmp": kw,
-                "pageNo": "1",
-                "listSize": "5",
-                "sort": ""
-            }, timeout=15)
-            response.raise_for_status()
-            json_data = response.json()
-            new_posts = []
-            for item in json_data["data"]:
-                category_name = item.get("category_name", "")
-                if not item.get("list"):
-                    continue
-                for entry in item["list"]:
-                    raw_subject = entry.get("stored_field_subject", "")
-                    subject = re.sub(r"<[^>]*>", "", raw_subject).strip()
-                    key = entry.get("search_key", "")
-                    reg = (entry.get("keyword_field_regdate") or "").strip()
-                    if not reg:
-                        y = (entry.get("stored_field_year") or "").strip()
-                        m = (entry.get("stored_field_month") or "").strip()
-                        d = (entry.get("stored_field_day") or "").strip()
-                        if y and m and d:
-                            reg = f"{y}{m.zfill(2)}{d.zfill(2)}"
-                    new_posts.append(
-                        {
-                            "code": key,
-                            "title": f"{category_name}-{subject}",
-                            "published_date": reg,
-                        }
-                    )
+    def _sort_posts(self, posts):
+        # 관보가 준 분류 순서(법률·대통령령·부령·고시·공고)는 유지하고 분류 안에서 발행일 최신순으로 둔다.
+        order = {}
+        for p in posts:
+            order.setdefault(p["title"].split("-", 1)[0], len(order))
+        posts = sorted(posts, key=lambda p: p["published_date"], reverse=True)
+        return sorted(posts, key=lambda p: order[p["title"].split("-", 1)[0]])
 
-            self._fetch_ok = True
-            return new_posts
+    def _fetch_keyword(self, kw):
+        response = self.session.post(self.url, headers=self.headers, data={
+            "mode": "keyword",
+            "index": "gwanbo",
+            "query": f"(unstored_field_subject:({kw})) AND keyword_category_order:(@@ORDER_NUM)",
+            "pQuery_tmp": kw,
+            "pageNo": "1",
+            "listSize": "5",
+            "sort": ""
+        }, timeout=15)
+        response.raise_for_status()
+        json_data = response.json()
+        new_posts = []
+        for item in json_data["data"]:
+            category_name = item.get("category_name", "")
+            if not item.get("list"):
+                continue
+            for entry in item["list"]:
+                raw_subject = entry.get("stored_field_subject", "")
+                subject = re.sub(r"<[^>]*>", "", raw_subject).strip()
+                key = entry.get("search_key", "")
+                reg = (entry.get("keyword_field_regdate") or "").strip()
+                if not reg:
+                    y = (entry.get("stored_field_year") or "").strip()
+                    m = (entry.get("stored_field_month") or "").strip()
+                    d = (entry.get("stored_field_day") or "").strip()
+                    if y and m and d:
+                        reg = f"{y}{m.zfill(2)}{d.zfill(2)}"
+                new_posts.append(
+                    {
+                        "code": key,
+                        "title": f"{category_name}-{subject}",
+                        "published_date": reg,
+                    }
+                )
 
-        except Exception as e:
-            tax_log("e", "gwanbo", f"모니터링 오류: {e}")
-            return []
+        return new_posts
 
     def check_update(self):
         self.updated = False
@@ -979,16 +1061,18 @@ class GwanboScraper:
                 "published_date": post.get("published_date", ""),
             }
             if post_code not in self.known_posts:
-                if not first_run:
+                if not first_run and self._should_notify(post):
                     tax_log("i", "gwanbo", f"새 글 발견: {post_title} (코드: {post_code})")
                     enqueue_notification(
-                        "대한민국 전자관보", post_title, self.keyword_search_page_url(), site_key="gwanbo",
+                        "대한민국 전자관보", post_title, self.page_url(post["keywords"][0]), site_key="gwanbo",
                         meta=[("발행일", _gwanbo_published_display(post.get("published_date", "")))],
                     )
                 self.updated = True
 
         if first_run and latest_posts:
             tax_log("i", "gwanbo", f"최초 실행: 현재 목록 {len(latest_posts)}건을 기준으로 저장했습니다(알림 생략).")
+        if self._save_new_keywords(posts, first_run):
+            self.updated = True
         if latest_posts:
             self.known_posts = latest_posts
         if self._fetch_ok and not self.updated:
@@ -1015,6 +1099,8 @@ class MoisScraper:
 
             rows = soup.select("table.table_style1.mobile tbody tr")
             new_posts = []
+            read_count = 0     # 제목을 읽은 행 수(제목으로 거르기 전)
+            matched_count = 0  # 그중 제목이 검색어에 맞는 행 수
 
             for tr in rows:
                 tds = tr.find_all("td")
@@ -1027,8 +1113,10 @@ class MoisScraper:
                 title = a.get_text(strip=True)
                 if not href or not title:
                     continue
+                read_count += 1
                 if self.search_keyword and self.search_keyword not in title:
                     continue
+                matched_count += 1
                 ntt_id = self._extract_ntt_id(href)
                 if not ntt_id:
                     continue
@@ -1038,6 +1126,12 @@ class MoisScraper:
                     "title": title,
                     "date": date,
                 })
+
+            # 첫 페이지에 검색어에 맞는 글이 없는 것은 정상이지만, 한 행도 읽지 못했거나 맞는 글의 번호를
+            # 하나도 읽지 못했다면 화면 구조가 바뀐 것이므로 "새로운 글이 없습니다"로 넘기지 않는다.
+            if not read_count or (matched_count and not new_posts):
+                tax_log("w", "mois", f"목록 {len(rows)}행 중 읽은 글이 없습니다(제목 {read_count}건, 검색어 일치 {matched_count}건). 조회 실패로 처리합니다.")
+                return []
 
             self._fetch_ok = True
             return new_posts
@@ -1342,15 +1436,15 @@ def show_board_overview(icon, item):
         base_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
         data = load_data()
         sections = [
-            ("홈택스", "hometax", manager.hometax_scraper.url),
-            ("기획재정부", "moef", manager.moef_scraper.url),
-            ("법제처", "moleg", manager.moleg_scraper.url),
-            ("전자관보", "gwanbo", manager.gwanbo_scraper.keyword_search_page_url()),
-            ("행정안전부", "mois", manager.mois_scraper.keyword_search_page_url()),
+            ("홈택스", "hometax", [("페이지 열기", manager.hometax_scraper.url)]),
+            ("기획재정부", "moef", manager.moef_scraper.page_links()),
+            ("법제처", "moleg", manager.moleg_scraper.page_links()),
+            ("전자관보", "gwanbo", manager.gwanbo_scraper.page_links()),
+            ("행정안전부", "mois", [("페이지 열기", manager.mois_scraper.keyword_search_page_url())]),
         ]
 
         cards = []
-        for title, key, url in sections:
+        for title, key, links in sections:
             posts = data.get(key, {})
             if key == "gwanbo":
                 list_block = _format_gwanbo_overview_html(posts)
@@ -1386,12 +1480,17 @@ def show_board_overview(icon, item):
             else:
                 heading_html = f"<h2>{escape(title)}</h2>"
 
+            links_html = "".join(
+                f'<a href="{escape(url)}" target="_blank" rel="noopener noreferrer">{escape(label)}</a>'
+                for label, url in links
+            )
+
             cards.append(
                 f"""
                 <section class="card">
                     <div class="head">
                         {heading_html}
-                        <a href="{escape(url)}" target="_blank" rel="noopener noreferrer">페이지 열기</a>
+                        <div class="links">{links_html}</div>
                     </div>
                     {list_block}
                 </section>
@@ -1464,6 +1563,11 @@ def show_board_overview(icon, item):
         }}
         .head h2:not(.card-site-heading) {{
             font-size: 18px;
+        }}
+        .head .links {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
         }}
         .head a {{
             background: #0078d7;
@@ -1967,7 +2071,7 @@ if __name__ == "__main__":
         else:
             _TEST_SITES = [
                 ("HomeTax",           "https://hometax.go.kr", "hometax"),
-                ("기획재정부",        "https://www.moef.go.kr/lw/lap/TbPrvntcList.do?bbsId=MOSFBBS_000000000055&menuNo=7050300&searchCondition3=1&searchKeyword3=%EC%86%8C%EB%93%9D%EC%84%B8", "moef"),
+                ("기획재정부",        "https://www.moef.go.kr/lw/lap/TbPrvntcList.do?bbsId=MOSFBBS_000000000055&menuNo=7050300&searchCondition3=1&searchKeyword3=%EC%86%8C%EB%93%9D%EC%84%B8%EB%B2%95", "moef"),
                 ("법제처",            "https://www.moleg.go.kr/lawinfo/makingList.mo?mid=a10104010000&pageCnt=10&lsClsCd=&cptOfiOrgCd=&keyField=lmNm&keyWord=%EC%86%8C%EB%93%9D%EC%84%B8%EB%B2%95&stYdFmt=&edYdFmt=", "moleg"),
                 ("대한민국 전자관보", "https://gwanbo.go.kr/user/search/searchKeyword.do?pKeyword=%EC%86%8C%EB%93%9D%EC%84%B8%EB%B2%95", "gwanbo"),
                 ("행정안전부",        "https://www.mois.go.kr/frt/bbs/type001/commonSelectBoardList.do?bbsId=BBSMSTR_000000000052", "mois"),
