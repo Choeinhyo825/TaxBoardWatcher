@@ -2,9 +2,9 @@
 ## _홈텍스 등 게시판 모니터링_
 ### 대상
 - [국세청 홈텍스 자료실][hometax]
-- [기획재정부 입법 행정예고(검색어 "소득세")][moef]
-- [법제처(검색어 "소득세법")][moleg]
-- [전자관보(검색어 "소득세법")][gwanbo]
+- 기획재정부 입법 행정예고: [소득세법][moef], [조세특례제한법][moef2]
+- 법제처: [소득세법][moleg], [조세특례제한법][moleg2]
+- 전자관보: [소득세법][gwanbo], [조세특례제한법][gwanbo2]
 - [행정안전부][mois]
 
 ### 기본 명령어
@@ -45,6 +45,14 @@ cd dist
 - 응답 `intgTbbsInqrDVOList` 의 `tbbsSn`(번호)·`tbbsTtl`(제목)·`lstAltDtm`(변경일) 사용, 글 코드는 `변경일_번호`
 - 조회가 막히면 브라우저 개발자 도구 네트워크 탭에서 위 요청의 본문·헤더를 다시 확인합니다.
 
+### 검색어 추가
+기재부·법제처·관보는 `KeywordBoard.keywords` 의 검색어로 각각 조회해 한 목록으로 합칩니다. 검색어를 추가할 때는 이 값만 고칩니다.
+- 기준 저장을 마친 검색어는 `board_data.json` 의 `_keywords` 에 게시판별로 기록합니다. 여기에 없는 검색어로만 나온 글은 첫 조회 때 알림 없이 저장합니다.
+- `_keywords` 가 없는 데이터(v5.0.7 이하)는 첫 번째 검색어만 저장된 것으로 보므로, 첫 번째 값(`소득세법`)은 바꾸지 않습니다.
+- 검색어 하나라도 조회에 실패하거나 결과가 0건이면 그 게시판은 저장하지 않습니다. 세 게시판 모두 결과가 나오는 검색어인지 먼저 확인합니다.
+- 관보는 `조세특례` 로 검색하면 괄호로 묶인 최근 입법예고(「조세특례제한법」 등)가 빠지므로 법 이름 전체를 씁니다.
+- 홈택스는 검색어 없이 최신 10건을, 행안부는 첫 페이지를 받아 제목으로 거르며 `_keywords` 를 쓰지 않습니다.
+
 ### 배포 (자동 업데이트)
 `v*` 태그를 push하면 GitHub Actions([.github/workflows/release.yml](.github/workflows/release.yml))가 exe를 빌드해 Release에 올리고,
 사용자 PC의 프로그램이 최신 Release를 확인해 트레이 메뉴에서 업데이트합니다.
@@ -61,7 +69,10 @@ git push origin master v5.0.2
 dist/readme.txt 를 참고 하세요.
 
    [hometax]: <https://hometax.go.kr/websquare/websquare.html?w2xPath=/ui/pp/index_pp.xml&tmIdx=16&tm2lIdx=1602000000&tm3lIdx=>
-   [moef]: <https://www.moef.go.kr/lw/lap/TbPrvntcList.do?bbsId=MOSFBBS_000000000055&menuNo=7050300&searchCondition3=1&searchKeyword3=%EC%86%8C%EB%93%9D%EC%84%B8>
+   [moef]: <https://www.moef.go.kr/lw/lap/TbPrvntcList.do?bbsId=MOSFBBS_000000000055&menuNo=7050300&searchCondition3=1&searchKeyword3=%EC%86%8C%EB%93%9D%EC%84%B8%EB%B2%95>
+   [moef2]: <https://www.moef.go.kr/lw/lap/TbPrvntcList.do?bbsId=MOSFBBS_000000000055&menuNo=7050300&searchCondition3=1&searchKeyword3=%EC%A1%B0%EC%84%B8%ED%8A%B9%EB%A1%80%EC%A0%9C%ED%95%9C%EB%B2%95>
    [moleg]: <https://www.moleg.go.kr/lawinfo/makingList.mo?mid=a10104010000&pageCnt=10&lsClsCd=&cptOfiOrgCd=&keyField=lmNm&keyWord=%EC%86%8C%EB%93%9D%EC%84%B8%EB%B2%95&stYdFmt=&edYdFmt=>
+   [moleg2]: <https://www.moleg.go.kr/lawinfo/makingList.mo?mid=a10104010000&pageCnt=10&lsClsCd=&cptOfiOrgCd=&keyField=lmNm&keyWord=%EC%A1%B0%EC%84%B8%ED%8A%B9%EB%A1%80%EC%A0%9C%ED%95%9C%EB%B2%95&stYdFmt=&edYdFmt=>
    [gwanbo]: <https://gwanbo.go.kr/user/search/searchKeyword.do?pKeyword=%EC%86%8C%EB%93%9D%EC%84%B8%EB%B2%95>
+   [gwanbo2]: <https://gwanbo.go.kr/user/search/searchKeyword.do?pKeyword=%EC%A1%B0%EC%84%B8%ED%8A%B9%EB%A1%80%EC%A0%9C%ED%95%9C%EB%B2%95>
    [mois]: <https://www.mois.go.kr/frt/bbs/type001/commonSelectBoardList.do?bbsId=BBSMSTR_000000000052>

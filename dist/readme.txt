@@ -3,8 +3,8 @@
 -------------------------------------------------------
 작성자: 최인효
 최초 작성일자: 2025-04-29
-최종 수정일자: 2026-12-08
-버전: v5.0.7
+최종 수정일자: 2026-12-23
+버전: v5.0.8
 
 -------------------------------------------------------
 설명:
@@ -16,9 +16,15 @@
 -------------------------------------------------------
 주요 URL:
 - 국세청 홈텍스 자료실: https://hometax.go.kr/websquare/websquare.html?w2xPath=/ui/pp/index_pp.xml&tmIdx=16&tm2lIdx=1602000000&tm3lIdx=
-- 기획재정부 입법 행정예고(검색어 "소득세"): https://www.moef.go.kr/lw/lap/TbPrvntcList.do?bbsId=MOSFBBS_000000000055&menuNo=7050300&searchCondition3=1&searchKeyword3=%EC%86%8C%EB%93%9D%EC%84%B8
-- 법제처(검색어 "소득세법"): https://www.moleg.go.kr/lawinfo/makingList.mo?mid=a10104010000&pageCnt=10&lsClsCd=&cptOfiOrgCd=&keyField=lmNm&keyWord=%EC%86%8C%EB%93%9D%EC%84%B8%EB%B2%95&stYdFmt=&edYdFmt=
-- 전자관보(검색어 "소득세법"): https://gwanbo.go.kr/user/search/searchKeyword.do?pKeyword=%EC%86%8C%EB%93%9D%EC%84%B8%EB%B2%95
+- 기획재정부 입법 행정예고
+    · 검색어 "소득세법": https://www.moef.go.kr/lw/lap/TbPrvntcList.do?bbsId=MOSFBBS_000000000055&menuNo=7050300&searchCondition3=1&searchKeyword3=%EC%86%8C%EB%93%9D%EC%84%B8%EB%B2%95
+    · 검색어 "조세특례제한법": https://www.moef.go.kr/lw/lap/TbPrvntcList.do?bbsId=MOSFBBS_000000000055&menuNo=7050300&searchCondition3=1&searchKeyword3=%EC%A1%B0%EC%84%B8%ED%8A%B9%EB%A1%80%EC%A0%9C%ED%95%9C%EB%B2%95
+- 법제처
+    · 검색어 "소득세법": https://www.moleg.go.kr/lawinfo/makingList.mo?mid=a10104010000&pageCnt=10&lsClsCd=&cptOfiOrgCd=&keyField=lmNm&keyWord=%EC%86%8C%EB%93%9D%EC%84%B8%EB%B2%95&stYdFmt=&edYdFmt=
+    · 검색어 "조세특례제한법": https://www.moleg.go.kr/lawinfo/makingList.mo?mid=a10104010000&pageCnt=10&lsClsCd=&cptOfiOrgCd=&keyField=lmNm&keyWord=%EC%A1%B0%EC%84%B8%ED%8A%B9%EB%A1%80%EC%A0%9C%ED%95%9C%EB%B2%95&stYdFmt=&edYdFmt=
+- 전자관보
+    · 검색어 "소득세법": https://gwanbo.go.kr/user/search/searchKeyword.do?pKeyword=%EC%86%8C%EB%93%9D%EC%84%B8%EB%B2%95
+    · 검색어 "조세특례제한법": https://gwanbo.go.kr/user/search/searchKeyword.do?pKeyword=%EC%A1%B0%EC%84%B8%ED%8A%B9%EB%A1%80%EC%A0%9C%ED%95%9C%EB%B2%95
 - 행정안전부: https://www.mois.go.kr/frt/bbs/type001/commonSelectBoardList.do?bbsId=BBSMSTR_000000000052
 
 -------------------------------------------------------
@@ -68,6 +74,15 @@ config.json 파일 항목 요약:
 
 -------------------------------------------------------
 변경 이력:
+
+[ v5.0.8 ]  2026-12-23
+  • 기획재정부·법제처·전자관보 검색어에 '조세특례제한법' 추가
+      - 기존 '소득세법'과 함께 조회 (기획재정부는 '소득세' → '소득세법'으로 변경)
+      - 업데이트 후 첫 조회 때 이미 올라와 있던 조세특례제한법 글은 알림 없이 목록에만 저장, 이후 새 글부터 알림
+  • 게시물 목록 화면 개선
+      - 두 검색어의 글을 합쳐 최신순으로 표시
+      - '페이지 열기' 버튼을 검색어별 버튼으로 분리(기획재정부·법제처·전자관보)
+  • 행정안전부 목록을 읽지 못한 경우 '새로운 글이 없습니다' 대신 조회 실패로 처리하고 재시도
 
 [ v5.0.7 ]  2026-12-08
   • 홈택스 조회 방식 변경
